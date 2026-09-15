@@ -1,6 +1,6 @@
 const express = require('express');
 const client = require('prom-client');
-const os = require('os');
+const { createCpuSampler, sampleMemoryPercent } = require('./resource-metrics');
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -49,32 +49,14 @@ const memoryGauge = new client.Gauge({
     registers: [register],
 });
 
-let lastCpuUsage = process.cpuUsage();
-let lastCpuTime = Date.now();
+const sampleCpuPercent = createCpuSampler();
 
 function updateResourceMetrics() {
-    const now = Date.now();
-    const elapsedMs = Math.max(now - lastCpuTime, 1);
-    const currentCpuUsage = process.cpuUsage(lastCpuUsage);
-    const usedMicros = currentCpuUsage.user + currentCpuUsage.system;
-    // Percent of one CPU core used on average over the window. (The old formula
-    // multiplied by os.cpus().length in both numerator and denominator, which
-    // cancelled out — removed as dead math.)
-    const cpuPercent = Math.min(
-        100,
-        (usedMicros / (elapsedMs * 1000)) * 100
-    );
-
-    const memoryPercent = Math.min(
-        100,
-        (process.memoryUsage().rss / os.totalmem()) * 100
-    );
+    const cpuPercent = sampleCpuPercent();
+    const memoryPercent = sampleMemoryPercent();
 
     cpuGauge.set({ service: 'service-a' }, Number(cpuPercent.toFixed(2)));
     memoryGauge.set({ service: 'service-a' }, Number(memoryPercent.toFixed(2)));
-
-    lastCpuUsage = process.cpuUsage();
-    lastCpuTime = now;
 }
 
 setInterval(updateResourceMetrics, 5000);

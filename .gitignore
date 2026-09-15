@@ -1,4 +1,11 @@
 *.log
+node_modules/
+results/
+
+# Working documentation: internal notes and planning, not part of the published
+# artifact. README.md is deliberately not covered here.
 doc/
-
-
+final.md
+need_to_be_FA.md
+intro.md
+prompt.md

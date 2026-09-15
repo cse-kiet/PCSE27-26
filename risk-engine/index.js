@@ -1,23 +1,37 @@
 const express = require('express');
 const axios = require('axios');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const {
     loadWeights,
+    weightWarning,
     normalizeMetrics,
     calculateRRS,
     classifySystem,
     decisionFromState,
 } = require('./risk-core');
+const engineMetrics = require('./metrics');
 
 const app = express();
 const port = process.env.PORT || 3002;
 
 const PROMETHEUS_URL = process.env.PROMETHEUS_URL || 'http://prometheus:9090';
-const TARGET_LABEL = process.env.CHAOS_TARGET_LABEL || 'app=service-a';
+// One knob identifies the service under test: the metric names, the metric
+// `service` label and the default chaos selector are all derived from it, so
+// they cannot drift apart (gating on one service's health while deleting
+// another's pods).
+const TARGET_SERVICE = process.env.TARGET_SERVICE || 'service-a';
+const METRIC_PREFIX = process.env.METRIC_PREFIX || TARGET_SERVICE.replace(/-/g, '_');
+const SERVICE_LABEL = process.env.SERVICE_LABEL || TARGET_SERVICE;
+const TARGET_LABEL = process.env.CHAOS_TARGET_LABEL || `app=${TARGET_SERVICE}`;
 const CHECK_INTERVAL_MS = Number(process.env.CHECK_INTERVAL_MS || 30000);
 const CHAOS_COOLDOWN_MS = Number(process.env.CHAOS_COOLDOWN_MS || 90000);
+const QUERY_TIMEOUT_MS = Number(process.env.QUERY_TIMEOUT_MS || 5000);
+// The chaos call is bounded too: an unreachable API server must not block the
+// event loop, which would take /health and /decision down with it.
+const KUBECTL_TIMEOUT_MS = Number(process.env.KUBECTL_TIMEOUT_MS || 10000);
 const WEIGHTS = loadWeights(process.env);
+const WEIGHT_PROBLEM = weightWarning(process.env);
 
 // When true, skip Prometheus and feed deterministic low-risk metrics so the
 // full SAFE -> ALLOW_CHAOS -> DELETED_POD -> self-heal cycle is reproducible
@@ -37,11 +51,14 @@ let lastDecision = {
 
 let lastChaosAt = 0;
 
+// Exported to /metrics so the gate's own decisions are graphable.
+const metrics = engineMetrics.createMetrics();
+
 async function queryPrometheus(query) {
     try {
         const response = await axios.get(`${PROMETHEUS_URL}/api/v1/query`, {
             params: { query },
-            timeout: 5000,
+            timeout: QUERY_TIMEOUT_MS,
         });
 
         const result = response.data?.data?.result;
@@ -58,19 +75,29 @@ async function queryPrometheus(query) {
     }
 }
 
+function buildQueries() {
+    return {
+        latencyMs: `avg_over_time(${METRIC_PREFIX}_last_request_latency_ms[1m])`,
+        errorRatePercent:
+            `(sum(rate(${METRIC_PREFIX}_request_errors_total[1m]))` +
+            ` / clamp_min(sum(rate(${METRIC_PREFIX}_requests_total[1m])), 0.0001)) * 100`,
+        cpuPercent: `avg(app_cpu_usage_percent{service="${SERVICE_LABEL}"})`,
+        memoryPercent: `avg(app_memory_usage_percent{service="${SERVICE_LABEL}"})`,
+    };
+}
+
 async function collectMetrics() {
     if (DEMO_SAFE_MODE) {
         console.log('[risk-engine] DEMO_SAFE_MODE active — using deterministic safe metrics');
         return { ...DEMO_SAFE_METRICS };
     }
 
+    const queries = buildQueries();
     const [latencyMs, errorRatePercent, cpuPercent, memoryPercent] = await Promise.all([
-        queryPrometheus('avg_over_time(service_a_last_request_latency_ms[1m])'),
-        queryPrometheus(
-            '(sum(rate(service_a_request_errors_total[1m])) / clamp_min(sum(rate(service_a_requests_total[1m])), 0.0001)) * 100'
-        ),
-        queryPrometheus('avg(app_cpu_usage_percent{service="service-a"})'),
-        queryPrometheus('avg(app_memory_usage_percent{service="service-a"})'),
+        queryPrometheus(queries.latencyMs),
+        queryPrometheus(queries.errorRatePercent),
+        queryPrometheus(queries.cpuPercent),
+        queryPrometheus(queries.memoryPercent),
     ]);
 
     return { latencyMs, errorRatePercent, cpuPercent, memoryPercent };
@@ -87,7 +114,27 @@ function hasObservability(metrics) {
     );
 }
 
+// A cycle can outlast the interval (four query timeouts plus a bounded kubectl
+// call). Without this guard two overlapping cycles could both read an expired
+// cooldown before either records its injection, deleting two pods from one
+// window. An overlapping tick is dropped, not queued.
+let evaluating = false;
+
 async function evaluateRiskAndAct() {
+    if (evaluating) {
+        console.warn('[risk-engine] Previous cycle still running; skipping this tick.');
+        return;
+    }
+
+    evaluating = true;
+    try {
+        await runCycle();
+    } finally {
+        evaluating = false;
+    }
+}
+
+async function runCycle() {
     const rawMetrics = await collectMetrics();
 
     if (!hasObservability(rawMetrics)) {
@@ -101,6 +148,7 @@ async function evaluateRiskAndAct() {
             chaosAction: 'BLOCKED_OBSERVABILITY_LOSS',
         };
         console.error('[risk-engine] Observability degraded or lost; chaos BLOCKED (fail-closed).');
+        engineMetrics.record(metrics, lastDecision);
         return;
     }
 
@@ -127,19 +175,30 @@ async function evaluateRiskAndAct() {
     console.log(`[risk-engine] Chaos Decision: ${decision}`);
     console.log(`[risk-engine] Chaos Action: ${chaosAction}`);
     console.log('-------------------------------------------------');
+    engineMetrics.record(metrics, lastDecision);
+}
+
+// All kubectl access goes through execFileSync with an argument array: no shell
+// is spawned, so a selector or pod name can never be interpreted as shell
+// syntax, and every call is bounded by a timeout.
+function kubectl(args) {
+    return execFileSync('kubectl', args, {
+        encoding: 'utf-8',
+        timeout: KUBECTL_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
+    });
 }
 
 function deleteOneTargetPod() {
-    const podName = execSync(
-        `kubectl get pods -l ${TARGET_LABEL} -o jsonpath="{.items[0].metadata.name}"`,
-        { encoding: 'utf-8' }
-    ).trim();
+    const podName = kubectl([
+        'get', 'pods', '-l', TARGET_LABEL, '-o', 'jsonpath={.items[0].metadata.name}',
+    ]).trim();
 
     if (!podName) {
         throw new Error(`No pod found for selector: ${TARGET_LABEL}`);
     }
 
-    execSync(`kubectl delete pod ${podName} --wait=false`, { stdio: 'inherit' });
+    kubectl(['delete', 'pod', podName, '--wait=false']);
     return podName;
 }
 
@@ -172,12 +231,23 @@ app.get('/decision', (_req, res) => {
     res.json(lastDecision);
 });
 
+app.get('/metrics', (_req, res) => {
+    res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.end(engineMetrics.render(metrics));
+});
+
 app.listen(port, () => {
     console.log(`[risk-engine] listening on port ${port}`);
     console.log(`[risk-engine] Prometheus URL: ${PROMETHEUS_URL}`);
     console.log(`[risk-engine] Check interval: ${CHECK_INTERVAL_MS}ms`);
     console.log(`[risk-engine] Chaos target selector: ${TARGET_LABEL}`);
+    console.log(`[risk-engine] Gating on metric prefix: ${METRIC_PREFIX} (service="${SERVICE_LABEL}")`);
     console.log(`[risk-engine] DEMO_SAFE_MODE: ${DEMO_SAFE_MODE}`);
+
+    if (WEIGHT_PROBLEM) {
+        console.warn(`[risk-engine] WARNING: ${WEIGHT_PROBLEM}`);
+    }
+    console.log(`[risk-engine] Weights: ${JSON.stringify(WEIGHTS)}`);
 
     evaluateRiskAndAct();
     setInterval(evaluateRiskAndAct, CHECK_INTERVAL_MS);

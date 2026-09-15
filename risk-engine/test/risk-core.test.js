@@ -8,6 +8,7 @@ const {
     SAFE_THRESHOLD,
     CRITICAL_THRESHOLD,
     loadWeights,
+    weightWarning,
     normalizeMetrics,
     calculateRRS,
     classifySystem,
@@ -96,4 +97,23 @@ test('default unhealthy baseline must block chaos', () => {
     const raw = { latencyMs: 900, errorRatePercent: 30, cpuPercent: 90, memoryPercent: 90 };
     const rrs = calculateRRS(normalizeMetrics(raw), DEFAULT_WEIGHTS);
     assert.equal(decisionFromState(classifySystem(rrs)), 'BLOCK_CHAOS');
+});
+
+// Weights that do not sum to one would silently move the SAFE/MODERATE/CRITICAL
+// boundaries, since RRS is only bounded by [0,100] when the weights sum to one.
+test('weightWarning accepts a well-formed weight set', () => {
+    assert.equal(weightWarning({}), null);
+    assert.equal(weightWarning({ W1: '0.5', W2: '0.3', W3: '0.1', W4: '0.1' }), null);
+});
+
+test('weights that do not sum to one are rejected in favour of the defaults', () => {
+    const bad = { W1: '0.5', W2: '0.5', W3: '0.5', W4: '0.5' };
+    assert.match(weightWarning(bad), /sum to 2/);
+    assert.deepEqual(loadWeights(bad), DEFAULT_WEIGHTS);
+});
+
+test('non-numeric and negative weights are rejected in favour of the defaults', () => {
+    assert.match(weightWarning({ W1: 'abc' }), /not a number/);
+    assert.match(weightWarning({ W1: '-0.5', W2: '0.5' }), /negative/);
+    assert.deepEqual(loadWeights({ W3: '-1' }), DEFAULT_WEIGHTS);
 });

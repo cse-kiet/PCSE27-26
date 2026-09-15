@@ -68,6 +68,7 @@ if (-not $SkipBuild) {
 
 Write-Step 'Deploying Kubernetes manifests'
 kubectl apply -f .\k8s\prometheus.yaml | Out-Host
+kubectl apply -f .\k8s\grafana.yaml | Out-Host
 kubectl apply -f .\k8s\services.yaml | Out-Host
 kubectl apply -f .\k8s\deployments.yaml | Out-Host
 
@@ -75,6 +76,8 @@ Write-Step 'Waiting for rollouts'
 kubectl rollout status deployment/service-a --timeout=180s | Out-Host
 kubectl rollout status deployment/service-b --timeout=180s | Out-Host
 kubectl rollout status deployment/risk-engine --timeout=180s | Out-Host
+kubectl rollout status deployment/prometheus --timeout=180s | Out-Host
+kubectl rollout status deployment/grafana --timeout=180s | Out-Host
 
 Write-Step 'Opening helper terminals'
 Start-ProjectTerminal -Title 'Adaptive Chaos - Prometheus PortForward' -Command 'kubectl port-forward svc/prometheus 9090:9090' -ProjectRoot $projectRoot

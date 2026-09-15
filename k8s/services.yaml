@@ -10,11 +10,39 @@ spec:
       port: 3000
       targetPort: 3000
 ---
+# Headless Service: DNS returns every Service A pod IP, so Prometheus discovers
+# each replica as its own scrape target and per-pod series stay distinct.
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-a-headless
+spec:
+  clusterIP: None
+  selector:
+    app: service-a
+  ports:
+    - protocol: TCP
+      port: 3000
+      targetPort: 3000
+---
 apiVersion: v1
 kind: Service
 metadata:
   name: service-b
 spec:
+  selector:
+    app: service-b
+  ports:
+    - protocol: TCP
+      port: 3001
+      targetPort: 3001
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-b-headless
+spec:
+  clusterIP: None
   selector:
     app: service-b
   ports:

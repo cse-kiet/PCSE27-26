@@ -10,16 +10,34 @@ data:
       scrape_interval: 5s
       evaluation_interval: 5s
 
+    # Scrape each pod directly (via the headless Services) rather than the
+    # ClusterIP. Scraping the Service would load-balance every scrape onto a
+    # single arbitrary pod, so avg() over "the instances" would silently be one
+    # pod's value and would move between pods without notice. Per-pod targets
+    # make avg() a genuine cross-replica mean and keep each replica's series
+    # distinct, so a deleted pod is visibly absent instead of masked.
     scrape_configs:
       - job_name: 'service-a'
         metrics_path: /metrics
-        static_configs:
-          - targets: ['service-a:3000']
+        dns_sd_configs:
+          - names: ['service-a-headless']
+            type: A
+            port: 3000
+            refresh_interval: 5s
 
       - job_name: 'service-b'
         metrics_path: /metrics
+        dns_sd_configs:
+          - names: ['service-b-headless']
+            type: A
+            port: 3001
+            refresh_interval: 5s
+
+      # The gate's own decisions: RRS, state, and chaos outcomes.
+      - job_name: 'risk-engine'
+        metrics_path: /metrics
         static_configs:
-          - targets: ['service-b:3001']
+          - targets: ['risk-engine:3002']
 ---
 apiVersion: apps/v1
 kind: Deployment

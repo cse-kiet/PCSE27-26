@@ -1,18 +1,28 @@
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const targetLabel = process.argv[2] || 'app=service-a';
+const KUBECTL_TIMEOUT_MS = Number(process.env.KUBECTL_TIMEOUT_MS || 10000);
+
+// Argument-array invocation, not a shell string: the selector arrives from the
+// command line, so it must never be interpreted as shell syntax.
+function kubectl(args) {
+    return execFileSync('kubectl', args, {
+        encoding: 'utf-8',
+        timeout: KUBECTL_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
+    });
+}
 
 function deleteOnePod(labelSelector) {
-    const podName = execSync(
-        `kubectl get pods -l ${labelSelector} -o jsonpath="{.items[0].metadata.name}"`,
-        { encoding: 'utf-8' }
-    ).trim();
+    const podName = kubectl([
+        'get', 'pods', '-l', labelSelector, '-o', 'jsonpath={.items[0].metadata.name}',
+    ]).trim();
 
     if (!podName) {
         throw new Error(`No pod found for selector: ${labelSelector}`);
     }
 
-    execSync(`kubectl delete pod ${podName} --wait=false`, { stdio: 'inherit' });
+    kubectl(['delete', 'pod', podName, '--wait=false']);
     return podName;
 }
 

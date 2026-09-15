@@ -14,14 +14,47 @@ const SAFE_THRESHOLD = 40;
 const CRITICAL_THRESHOLD = 70;
 
 // Weights are read from the process environment (W1..W4) with these defaults.
+const WEIGHT_SUM_TOLERANCE = 0.001;
+
 function loadWeights(env) {
     const e = env || {};
-    return {
+    const weights = {
         latency: Number(e.W1 ?? DEFAULT_WEIGHTS.latency),
         errorRate: Number(e.W2 ?? DEFAULT_WEIGHTS.errorRate),
         cpu: Number(e.W3 ?? DEFAULT_WEIGHTS.cpu),
         memory: Number(e.W4 ?? DEFAULT_WEIGHTS.memory),
     };
+
+    return weightWarning(e) === null ? weights : { ...DEFAULT_WEIGHTS };
+}
+
+// Returns null when the configured weights are usable, or a human-readable
+// reason why they were rejected. A rejected set silently falls back to the
+// defaults rather than being applied: the RRS is only guaranteed to lie in
+// [0,100] when the weights sum to one, and an off-sum set would quietly move
+// the SAFE/MODERATE/CRITICAL boundaries. Callers should surface the reason.
+function weightWarning(env) {
+    const e = env || {};
+    const values = [
+        Number(e.W1 ?? DEFAULT_WEIGHTS.latency),
+        Number(e.W2 ?? DEFAULT_WEIGHTS.errorRate),
+        Number(e.W3 ?? DEFAULT_WEIGHTS.cpu),
+        Number(e.W4 ?? DEFAULT_WEIGHTS.memory),
+    ];
+
+    if (!values.every(Number.isFinite)) {
+        return 'weight is not a number; using defaults';
+    }
+    if (values.some((w) => w < 0)) {
+        return 'weight is negative; using defaults';
+    }
+
+    const sum = values.reduce((total, w) => total + w, 0);
+    if (Math.abs(sum - 1) > WEIGHT_SUM_TOLERANCE) {
+        return `weights sum to ${sum} instead of 1; using defaults`;
+    }
+
+    return null;
 }
 
 // Map raw metrics of mixed units onto one 0-100 scale so they can be summed.
@@ -67,6 +100,7 @@ module.exports = {
     SAFE_THRESHOLD,
     CRITICAL_THRESHOLD,
     loadWeights,
+    weightWarning,
     normalizeMetrics,
     calculateRRS,
     classifySystem,

@@ -47,6 +47,15 @@ spec:
               value: "0.05"
           ports:
             - containerPort: 3000
+          # The limit is what the memory signal is measured against: without it
+          # the container reports its usage as a fraction of the node's RAM.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -68,6 +77,13 @@ spec:
           imagePullPolicy: Never
           ports:
             - containerPort: 3001
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -107,5 +123,14 @@ spec:
               value: "0.10"
             - name: DEMO_SAFE_MODE
               value: "false"
+            - name: TARGET_SERVICE
+              value: service-a
           ports:
             - containerPort: 3002
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

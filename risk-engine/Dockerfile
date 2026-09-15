@@ -7,6 +7,7 @@ COPY package.json ./
 RUN npm install --omit=dev
 COPY index.js ./
 COPY risk-core.js ./
+COPY metrics.js ./
 
 EXPOSE 3002
 CMD ["npm", "start"]
