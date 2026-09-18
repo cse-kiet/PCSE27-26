@@ -1,11 +1,10 @@
 *.log
 node_modules/
 results/
+docs-backup-*.tar.gz
 
-# Working documentation: internal notes and planning, not part of the published
-# artifact. README.md is deliberately not covered here.
-doc/
-final.md
-need_to_be_FA.md
-intro.md
-prompt.md
+# The two living documents are tracked. doc/ otherwise holds scratch notes and
+# is not part of the published artifact.
+doc/*
+!doc/description.md
+!doc/task.md

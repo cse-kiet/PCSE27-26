@@ -1,3 +1,20 @@
+# run-all.ps1 — Windows one-click launcher for the whole stack.
+#
+# Validates the toolchain, starts minikube, builds the images, applies the
+# manifests, and opens the port-forwards (and optionally the dashboard).
+#
+# NOTE: this launcher builds three images and applies four manifests — it does
+# NOT build adaptive-chaos-loadgen:local and does NOT apply k8s/loadgen.yaml.
+# A cluster started this way has no traffic source, so the gate reports UNKNOWN
+# / BLOCK_CHAOS until the load generator is started by hand:
+#     kubectl scale deployment/loadgen --replicas=1
+# The full documented run path is doc/description.md section 5.
+#
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File .\scripts\run-all.ps1
+#   ... -SkipBuild      skip the image builds
+#   ... -NoDashboard    do not open the minikube dashboard
+
 param(
     [switch]$SkipBuild,
     [switch]$NoDashboard

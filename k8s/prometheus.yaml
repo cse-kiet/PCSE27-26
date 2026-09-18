@@ -61,6 +61,26 @@ spec:
             - --storage.tsdb.path=/prometheus
           ports:
             - containerPort: 9090
+          # Without a readiness probe a container counts as Ready the moment it
+          # starts, before Prometheus has bound :9090. The Service then holds an
+          # endpoint that refuses connections, and `kubectl rollout status`
+          # -- which demo.sh and showcase.sh use as their "Prometheus is up"
+          # gate -- returns during that window. /-/ready answers 200 only once
+          # the query API can actually serve, so readiness becomes meaningful.
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9090
+            periodSeconds: 2
+            failureThreshold: 3
+          # A request is what lifts this pod out of BestEffort QoS, so it is not
+          # the first thing evicted under node pressure. Deliberately no memory
+          # limit: a limit would let the kernel OOM-kill Prometheus as the TSDB
+          # grows, which is the failure mode being avoided here.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
           volumeMounts:
             - name: prometheus-config-volume
               mountPath: /etc/prometheus

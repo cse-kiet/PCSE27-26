@@ -27,6 +27,19 @@ const TARGET_LABEL = process.env.CHAOS_TARGET_LABEL || `app=${TARGET_SERVICE}`;
 const CHECK_INTERVAL_MS = Number(process.env.CHECK_INTERVAL_MS || 30000);
 const CHAOS_COOLDOWN_MS = Number(process.env.CHAOS_COOLDOWN_MS || 90000);
 const QUERY_TIMEOUT_MS = Number(process.env.QUERY_TIMEOUT_MS || 5000);
+// One slow query must not be enough to call the system unobservable: a single
+// 5s hiccup (TSDB compaction, a cold scrape) would otherwise turn an entire
+// cycle into a fail-closed block. Worst case per cycle stays inside the check
+// interval -- the four queries run in parallel, so 3 attempts * 5s + 2 delays
+// is ~16s against a 30s interval.
+const QUERY_ATTEMPTS = Number(process.env.QUERY_ATTEMPTS || 3);
+const QUERY_RETRY_DELAY_MS = Number(process.env.QUERY_RETRY_DELAY_MS || 500);
+// Prometheus and this process are scaled up together, but this container binds
+// its port in about a second while Prometheus needs several. Waiting for
+// /-/ready before the first cycle keeps that race out of the decision log
+// instead of opening every deploy with a guaranteed BLOCKED_OBSERVABILITY_LOSS.
+const STARTUP_WAIT_MS = Number(process.env.STARTUP_WAIT_MS || 60000);
+const STARTUP_POLL_MS = Number(process.env.STARTUP_POLL_MS || 1000);
 // The chaos call is bounded too: an unreachable API server must not block the
 // event loop, which would take /health and /decision down with it.
 const KUBECTL_TIMEOUT_MS = Number(process.env.KUBECTL_TIMEOUT_MS || 10000);
@@ -54,25 +67,70 @@ let lastChaosAt = 0;
 // Exported to /metrics so the gate's own decisions are graphable.
 const metrics = engineMetrics.createMetrics();
 
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function queryPrometheus(query) {
-    try {
-        const response = await axios.get(`${PROMETHEUS_URL}/api/v1/query`, {
-            params: { query },
-            timeout: QUERY_TIMEOUT_MS,
-        });
+    let lastError = null;
 
-        const result = response.data?.data?.result;
-        if (!Array.isArray(result) || result.length === 0) {
-            return null;
+    for (let attempt = 1; attempt <= QUERY_ATTEMPTS; attempt += 1) {
+        try {
+            const response = await axios.get(`${PROMETHEUS_URL}/api/v1/query`, {
+                params: { query },
+                timeout: QUERY_TIMEOUT_MS,
+            });
+
+            const result = response.data?.data?.result;
+            if (!Array.isArray(result) || result.length === 0) {
+                return null;
+            }
+
+            const value = Number(result[0].value?.[1]);
+            return Number.isFinite(value) ? value : null;
+        } catch (error) {
+            lastError = error;
+            if (attempt < QUERY_ATTEMPTS) {
+                console.warn(
+                    `[risk-engine] Prometheus query failed (attempt ${attempt}/${QUERY_ATTEMPTS}),`
+                    + ` retrying in ${QUERY_RETRY_DELAY_MS}ms: ${query}`,
+                );
+                console.warn(`[risk-engine] ${error.message}`);
+                await sleep(QUERY_RETRY_DELAY_MS);
+            }
         }
-
-        const value = Number(result[0].value?.[1]);
-        return Number.isFinite(value) ? value : null;
-    } catch (error) {
-        console.error(`[risk-engine] Prometheus query failed: ${query}`);
-        console.error(`[risk-engine] ${error.message}`);
-        return null;
     }
+
+    console.error(`[risk-engine] Prometheus query failed: ${query}`);
+    console.error(`[risk-engine] ${lastError.message}`);
+    return null;
+}
+
+// Prometheus exposes /-/ready, which answers 200 only once the query API can
+// serve. Polling it through the same Service URL the queries use is the
+// precondition the gate actually cares about, so readiness and querying cannot
+// disagree about what "up" means.
+async function waitForPrometheus() {
+    const deadline = Date.now() + STARTUP_WAIT_MS;
+
+    while (Date.now() < deadline) {
+        try {
+            await axios.get(`${PROMETHEUS_URL}/-/ready`, { timeout: QUERY_TIMEOUT_MS });
+            console.log('[risk-engine] Prometheus is ready');
+            return true;
+        } catch {
+            await sleep(STARTUP_POLL_MS);
+        }
+    }
+
+    // Not fatal: the cycles that follow fail closed and say so on their own. A
+    // gate that runs and reports UNKNOWN is more useful than one that never
+    // starts because a dependency is missing.
+    console.warn(
+        `[risk-engine] Prometheus not ready after ${STARTUP_WAIT_MS}ms;`
+        + ' starting the control loop anyway (cycles will fail closed).',
+    );
+    return false;
 }
 
 function buildQueries() {
@@ -249,6 +307,13 @@ app.listen(port, () => {
     }
     console.log(`[risk-engine] Weights: ${JSON.stringify(WEIGHTS)}`);
 
-    evaluateRiskAndAct();
-    setInterval(evaluateRiskAndAct, CHECK_INTERVAL_MS);
+    const loop = () => {
+        evaluateRiskAndAct();
+        setInterval(evaluateRiskAndAct, CHECK_INTERVAL_MS);
+    };
+
+    // /health and /decision are already serving: the wait below is asynchronous
+    // and does not block the event loop, so the pod stays reachable while
+    // Prometheus comes up.
+    waitForPrometheus().then(loop);
 });
