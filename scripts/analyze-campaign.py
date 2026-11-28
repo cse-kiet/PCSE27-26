@@ -47,6 +47,10 @@ def parse_engine_log(path):
                 state = rrs = action = None
 
             # Fail-closed cycles never log an RRS or a Chaos Action line.
+            elif "BLOCKED_NO_TRAFFIC" in line:
+                cycles.append({"state": "UNKNOWN", "rrs": None,
+                               "action": "BLOCKED_NO_TRAFFIC"})
+                state = rrs = action = None
             elif "fail-closed" in line:
                 cycles.append({"state": "UNKNOWN", "rrs": None,
                                "action": "BLOCKED_OBSERVABILITY_LOSS"})
@@ -73,6 +77,13 @@ def summarise_arm(results_dir, arm):
         cycles = parse_engine_log(engine) if os.path.exists(engine) else []
         states = Counter(c["state"] for c in cycles)
         actions = Counter(c["action"] for c in cycles)
+
+        # The ungated arm records its schedule-driven deletions separately.
+        injections = os.path.join(results_dir, f"{arm}-run{run_number}-injections.log")
+        if os.path.exists(injections):
+            with open(injections) as handle:
+                actions["DELETED_POD"] += sum(
+                    1 for line in handle if line.startswith("DELETED_POD"))
         rrs_values = [c["rrs"] for c in cycles if c["rrs"] is not None]
 
         entry = {
@@ -112,7 +123,9 @@ def main():
 
         deleted = [r["actions"].get("DELETED_POD", 0) for r in runs]
         blocked = [r["actions"].get("SKIPPED", 0) +
-                   r["actions"].get("BLOCKED_OBSERVABILITY_LOSS", 0) for r in runs]
+                   r["actions"].get("BLOCKED_OBSERVABILITY_LOSS", 0) +
+                   r["actions"].get("BLOCKED_NO_TRAFFIC", 0) +
+                   r["actions"].get("SKIPPED_INSUFFICIENT_REPLICAS", 0) for r in runs]
         cooldown = [r["actions"].get("SKIPPED_COOLDOWN", 0) for r in runs]
 
         # State mix as a percentage of each run's cycles.

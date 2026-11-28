@@ -38,6 +38,12 @@ data:
         metrics_path: /metrics
         static_configs:
           - targets: ['risk-engine:3002']
+
+      # Client-side outcomes, including connection failures during pod deletion.
+      - job_name: 'loadgen'
+        metrics_path: /metrics
+        static_configs:
+          - targets: ['loadgen:3005']
 ---
 apiVersion: apps/v1
 kind: Deployment

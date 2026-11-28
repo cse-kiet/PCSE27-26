@@ -39,9 +39,39 @@ function memoryLimitBytes() {
     return os.totalmem();
 }
 
-// Percent of one CPU core used, averaged over the interval since the previous
-// sample. Tracks deltas rather than totals so the reading is instantaneous.
+const CGROUP_V2_CPU_MAX = '/sys/fs/cgroup/cpu.max';
+const CGROUP_V1_CPU_QUOTA = '/sys/fs/cgroup/cpu/cpu.cfs_quota_us';
+const CGROUP_V1_CPU_PERIOD = '/sys/fs/cgroup/cpu/cpu.cfs_period_us';
+
+// CPU cores the container may use, from its cgroup quota. Falls back to one
+// core when unbounded, which keeps the old "percent of one core" reading.
+function cpuLimitCores() {
+    try {
+        const [quota, period] = fs.readFileSync(CGROUP_V2_CPU_MAX, 'utf-8').trim().split(/\s+/);
+        if (quota !== 'max' && Number(quota) > 0 && Number(period) > 0) {
+            return Number(quota) / Number(period);
+        }
+        return 1;
+    } catch {
+        // Not cgroup v2; try v1.
+    }
+    try {
+        const quota = Number(fs.readFileSync(CGROUP_V1_CPU_QUOTA, 'utf-8').trim());
+        const period = Number(fs.readFileSync(CGROUP_V1_CPU_PERIOD, 'utf-8').trim());
+        if (quota > 0 && period > 0) {
+            return quota / period;
+        }
+    } catch {
+        // No CPU cgroup visible on this platform.
+    }
+    return 1;
+}
+
+// Percent of the container's CPU limit used, averaged over the interval since
+// the previous sample. Measured against the limit, like memory, so 100 means
+// the container is at its cap rather than at one full core.
 function createCpuSampler() {
+    const limitCores = cpuLimitCores();
     let lastUsage = process.cpuUsage();
     let lastAt = Date.now();
 
@@ -54,7 +84,7 @@ function createCpuSampler() {
         lastUsage = process.cpuUsage();
         lastAt = now;
 
-        return Math.min(100, (usedMicros / (elapsedMs * 1000)) * 100);
+        return Math.min(100, (usedMicros / (elapsedMs * 1000 * limitCores)) * 100);
     };
 }
 
@@ -63,4 +93,4 @@ function sampleMemoryPercent() {
     return Math.min(100, (rss / memoryLimitBytes()) * 100);
 }
 
-module.exports = { createCpuSampler, sampleMemoryPercent, memoryLimitBytes };
+module.exports = { createCpuSampler, sampleMemoryPercent, memoryLimitBytes, cpuLimitCores };

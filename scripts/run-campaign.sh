@@ -121,6 +121,7 @@ arm_ungated() {
     for run in $(seq 1 "$RUNS"); do
         log "=== ungated run $run/$RUNS (${RUN_SECONDS}s) ==="
         reset_client_counters
+        : > "$RESULTS_DIR/ungated-run$run-injections.log"
 
         # Schedule-based injection: one pod every UNGATED_DELETE_INTERVAL_S,
         # with no reference to system state.
@@ -131,6 +132,9 @@ arm_ungated() {
                 if [ -n "$pod" ]; then
                     kubectl delete pod "$pod" --wait=false >/dev/null 2>&1
                     log "ungated injection: deleted $pod"
+                    # No engine log exists in this arm, so deletions are
+                    # recorded here for analyze-campaign.py to count.
+                    echo "DELETED_POD:$pod" >> "$RESULTS_DIR/ungated-run$run-injections.log"
                 fi
                 sleep "$UNGATED_DELETE_INTERVAL_S"
             done

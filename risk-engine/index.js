@@ -1,6 +1,9 @@
 const express = require('express');
 const axios = require('axios');
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+
+const execFileAsync = promisify(execFile);
 
 const {
     loadWeights,
@@ -40,9 +43,17 @@ const QUERY_RETRY_DELAY_MS = Number(process.env.QUERY_RETRY_DELAY_MS || 500);
 // instead of opening every deploy with a guaranteed BLOCKED_OBSERVABILITY_LOSS.
 const STARTUP_WAIT_MS = Number(process.env.STARTUP_WAIT_MS || 60000);
 const STARTUP_POLL_MS = Number(process.env.STARTUP_POLL_MS || 1000);
-// The chaos call is bounded too: an unreachable API server must not block the
-// event loop, which would take /health and /decision down with it.
+// The chaos call is bounded too: an unreachable API server must not stall the
+// cycle indefinitely. kubectl runs asynchronously, so /health and /decision
+// keep serving while it does.
 const KUBECTL_TIMEOUT_MS = Number(process.env.KUBECTL_TIMEOUT_MS || 10000);
+// With no traffic the error rate reads 0 and latency reads nothing, which would
+// score as SAFE. An idle service is not evidence of health, so below this rate
+// the cycle blocks instead of injecting.
+const MIN_REQUEST_RPS = Number(process.env.MIN_REQUEST_RPS || 0.5);
+// Deleting a pod must leave at least one Ready replica serving. With fewer than
+// this many Ready, non-terminating pods the injection is skipped.
+const MIN_READY_PODS = Number(process.env.MIN_READY_PODS || 2);
 const WEIGHTS = loadWeights(process.env);
 const WEIGHT_PROBLEM = weightWarning(process.env);
 
@@ -50,7 +61,9 @@ const WEIGHT_PROBLEM = weightWarning(process.env);
 // full SAFE -> ALLOW_CHAOS -> DELETED_POD -> self-heal cycle is reproducible
 // for a demo, independent of live conditions.
 const DEMO_SAFE_MODE = process.env.DEMO_SAFE_MODE === 'true';
-const DEMO_SAFE_METRICS = { latencyMs: 120, errorRatePercent: 0.2, cpuPercent: 5, memoryPercent: 20 };
+const DEMO_SAFE_METRICS = {
+    latencyMs: 120, errorRatePercent: 0.2, cpuPercent: 5, memoryPercent: 20, requestRps: 5,
+};
 
 let lastDecision = {
     timestamp: null,
@@ -133,9 +146,16 @@ async function waitForPrometheus() {
     return false;
 }
 
+// Latency is the true mean over the last minute across every replica, taken
+// from the histogram's _sum/_count. The last-request gauge was one sample per
+// scrape, and without an outer aggregation it returned one series per pod, of
+// which only the first was read.
 function buildQueries() {
     return {
-        latencyMs: `avg_over_time(${METRIC_PREFIX}_last_request_latency_ms[1m])`,
+        latencyMs:
+            `sum(rate(${METRIC_PREFIX}_request_latency_ms_sum[1m]))` +
+            ` / clamp_min(sum(rate(${METRIC_PREFIX}_request_latency_ms_count[1m])), 0.0001)`,
+        requestRps: `sum(rate(${METRIC_PREFIX}_requests_total[1m]))`,
         errorRatePercent:
             `(sum(rate(${METRIC_PREFIX}_request_errors_total[1m]))` +
             ` / clamp_min(sum(rate(${METRIC_PREFIX}_requests_total[1m])), 0.0001)) * 100`,
@@ -151,14 +171,15 @@ async function collectMetrics() {
     }
 
     const queries = buildQueries();
-    const [latencyMs, errorRatePercent, cpuPercent, memoryPercent] = await Promise.all([
+    const [latencyMs, errorRatePercent, cpuPercent, memoryPercent, requestRps] = await Promise.all([
         queryPrometheus(queries.latencyMs),
         queryPrometheus(queries.errorRatePercent),
         queryPrometheus(queries.cpuPercent),
         queryPrometheus(queries.memoryPercent),
+        queryPrometheus(queries.requestRps),
     ]);
 
-    return { latencyMs, errorRatePercent, cpuPercent, memoryPercent };
+    return { latencyMs, errorRatePercent, cpuPercent, memoryPercent, requestRps };
 }
 
 // Fail-closed: any metric we cannot observe means we cannot confirm the system
@@ -168,7 +189,8 @@ function hasObservability(metrics) {
         metrics.latencyMs !== null &&
         metrics.errorRatePercent !== null &&
         metrics.cpuPercent !== null &&
-        metrics.memoryPercent !== null
+        metrics.memoryPercent !== null &&
+        metrics.requestRps !== null
     );
 }
 
@@ -187,6 +209,10 @@ async function evaluateRiskAndAct() {
     evaluating = true;
     try {
         await runCycle();
+    } catch (error) {
+        // A cycle that throws must not take the controller down; the next tick
+        // starts from a clean evaluation.
+        console.error(`[risk-engine] Cycle failed: ${error.message}`);
     } finally {
         evaluating = false;
     }
@@ -210,11 +236,29 @@ async function runCycle() {
         return;
     }
 
+    if (rawMetrics.requestRps < MIN_REQUEST_RPS) {
+        lastDecision = {
+            timestamp: new Date().toISOString(),
+            rawMetrics,
+            normalizedMetrics: null,
+            rrs: null,
+            systemState: 'UNKNOWN',
+            decision: 'BLOCK_CHAOS',
+            chaosAction: 'BLOCKED_NO_TRAFFIC',
+        };
+        console.error(
+            `[risk-engine] Request rate ${rawMetrics.requestRps.toFixed(2)} rps is below`
+            + ` ${MIN_REQUEST_RPS} rps; chaos BLOCKED_NO_TRAFFIC (fail-closed).`,
+        );
+        engineMetrics.record(metrics, lastDecision);
+        return;
+    }
+
     const normalizedMetrics = normalizeMetrics(rawMetrics);
     const rrs = calculateRRS(normalizedMetrics, WEIGHTS);
     const systemState = classifySystem(rrs);
     const decision = decisionFromState(systemState);
-    const chaosAction = tryInjectChaos(decision);
+    const chaosAction = await tryInjectChaos(decision);
 
     lastDecision = {
         timestamp: new Date().toISOString(),
@@ -236,31 +280,40 @@ async function runCycle() {
     engineMetrics.record(metrics, lastDecision);
 }
 
-// All kubectl access goes through execFileSync with an argument array: no shell
-// is spawned, so a selector or pod name can never be interpreted as shell
-// syntax, and every call is bounded by a timeout.
-function kubectl(args) {
-    return execFileSync('kubectl', args, {
+// All kubectl access goes through execFile with an argument array: no shell is
+// spawned, so a selector or pod name can never be interpreted as shell syntax,
+// and every call is bounded by a timeout.
+async function kubectl(args) {
+    const { stdout } = await execFileAsync('kubectl', args, {
         encoding: 'utf-8',
         timeout: KUBECTL_TIMEOUT_MS,
         killSignal: 'SIGKILL',
     });
+    return stdout;
 }
 
-function deleteOneTargetPod() {
-    const podName = kubectl([
-        'get', 'pods', '-l', TARGET_LABEL, '-o', 'jsonpath={.items[0].metadata.name}',
-    ]).trim();
+function isReady(pod) {
+    const conditions = pod.status?.conditions || [];
+    return conditions.some((c) => c.type === 'Ready' && c.status === 'True');
+}
 
-    if (!podName) {
-        throw new Error(`No pod found for selector: ${TARGET_LABEL}`);
+// Returns the pod to delete, or null when deleting one would leave fewer than
+// one Ready replica. Pods already terminating are excluded so a slow deletion
+// from the previous injection is never counted as serving capacity.
+async function pickTargetPod() {
+    const list = JSON.parse(await kubectl(['get', 'pods', '-l', TARGET_LABEL, '-o', 'json']));
+    const candidates = (list.items || [])
+        .filter((pod) => !pod.metadata.deletionTimestamp && isReady(pod))
+        .map((pod) => pod.metadata.name)
+        .sort();
+
+    if (candidates.length === 0) {
+        throw new Error(`No Ready pod found for selector: ${TARGET_LABEL}`);
     }
-
-    kubectl(['delete', 'pod', podName, '--wait=false']);
-    return podName;
+    return candidates.length >= MIN_READY_PODS ? candidates[0] : null;
 }
 
-function tryInjectChaos(decision) {
+async function tryInjectChaos(decision) {
     if (decision !== 'ALLOW_CHAOS') {
         return 'SKIPPED';
     }
@@ -271,7 +324,11 @@ function tryInjectChaos(decision) {
     }
 
     try {
-        const deletedPod = deleteOneTargetPod();
+        const deletedPod = await pickTargetPod();
+        if (deletedPod === null) {
+            return 'SKIPPED_INSUFFICIENT_REPLICAS';
+        }
+        await kubectl(['delete', 'pod', deletedPod, '--wait=false']);
         lastChaosAt = now;
         console.log(`[risk-engine] Chaos action executed: deleted pod ${deletedPod}`);
         return `DELETED_POD:${deletedPod}`;
@@ -301,6 +358,7 @@ app.listen(port, () => {
     console.log(`[risk-engine] Chaos target selector: ${TARGET_LABEL}`);
     console.log(`[risk-engine] Gating on metric prefix: ${METRIC_PREFIX} (service="${SERVICE_LABEL}")`);
     console.log(`[risk-engine] DEMO_SAFE_MODE: ${DEMO_SAFE_MODE}`);
+    console.log(`[risk-engine] Minimum traffic: ${MIN_REQUEST_RPS} rps, minimum Ready pods: ${MIN_READY_PODS}`);
 
     if (WEIGHT_PROBLEM) {
         console.warn(`[risk-engine] WARNING: ${WEIGHT_PROBLEM}`);

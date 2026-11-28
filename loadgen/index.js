@@ -78,36 +78,45 @@ function summarise(current) {
     };
 }
 
+// Cumulative per-outcome counts for Prometheus. Unlike `stats`, these are never
+// reset by /reset, so rate() over them stays continuous across campaign runs.
+const OUTCOMES = ['ok', 'serverErrors', 'clientErrors', 'transportErrors', 'timeouts'];
+const lifetime = Object.fromEntries(OUTCOMES.map((outcome) => [outcome, 0]));
+
 function issueRequest() {
     const startedAt = Date.now();
+    let settled = false;
+
+    // Exactly one outcome per request. Destroying a timed-out request also emits
+    // 'error' (socket hang up), which would otherwise count it a second time as
+    // a transport error.
+    const settle = (outcome, errorMessage) => {
+        if (settled) return;
+        settled = true;
+        stats.total += 1;
+        stats[outcome] += 1;
+        lifetime[outcome] += 1;
+        if (errorMessage) stats.lastError = errorMessage;
+        stats.durations.push(Date.now() - startedAt);
+    };
 
     const request = http.get(TARGET_URL, (response) => {
+        let outcome = 'ok';
+        if (response.statusCode >= 500) outcome = 'serverErrors';
+        else if (response.statusCode >= 400) outcome = 'clientErrors';
+
         response.resume(); // drain; the body is not needed
-        response.on('end', () => {
-            stats.total += 1;
-            stats.durations.push(Date.now() - startedAt);
-        });
-        if (response.statusCode >= 500) stats.serverErrors += 1;
-        else if (response.statusCode >= 400) stats.clientErrors += 1;
-        else stats.ok += 1;
+        response.on('end', () => settle(outcome));
     });
 
     request.setTimeout(REQUEST_TIMEOUT_MS, () => {
         // A request that outlives its budget is a client-visible failure even
         // though no response arrived.
-        stats.total += 1;
-        stats.timeouts += 1;
-        stats.lastError = `timeout after ${REQUEST_TIMEOUT_MS}ms`;
-        stats.durations.push(Date.now() - startedAt);
+        settle('timeouts', `timeout after ${REQUEST_TIMEOUT_MS}ms`);
         request.destroy();
     });
 
-    request.on('error', (error) => {
-        stats.total += 1;
-        stats.transportErrors += 1;
-        stats.lastError = error.message;
-        stats.durations.push(Date.now() - startedAt);
-    });
+    request.on('error', (error) => settle('transportErrors', error.message));
 }
 
 function startWorker(workerId) {
@@ -131,6 +140,18 @@ app.get('/health', (_req, res) => {
 
 app.get('/stats', (_req, res) => {
     res.json(summarise(stats));
+});
+
+// Client-visible outcomes in Prometheus text format, so failures caused by pod
+// deletion (which never reach Service A's own counters) are observable.
+app.get('/metrics', (_req, res) => {
+    const lines = [
+        '# HELP loadgen_requests_total Requests completed by the load generator, by outcome',
+        '# TYPE loadgen_requests_total counter',
+        ...OUTCOMES.map((outcome) => `loadgen_requests_total{outcome="${outcome}"} ${lifetime[outcome]}`),
+    ];
+    res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.end(`${lines.join('\n')}\n`);
 });
 
 // Counter reset between runs, so each arm's window is measured independently.
