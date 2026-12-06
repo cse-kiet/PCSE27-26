@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install risk-engine dependencies
+        run: npm ci
+        working-directory: ./risk-engine
+
+      - name: Run risk-engine tests
+        run: node --test
+        working-directory: ./risk-engine
+
+      - name: Install loadgen dependencies
+        run: npm ci
+        working-directory: ./loadgen
+
+      - name: Run loadgen tests
+        run: node --test
+        working-directory: ./loadgen
+
+  lint:
+    name: Lint & Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check JavaScript syntax
+        run: |
+          find . -name "*.js" -not -path "./node_modules/*" -not -path "./.git/*" | xargs -I {} node --check {}
+
+  audit:
+    name: Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Audit risk-engine dependencies
+        run: npm audit --audit-level=high
+        working-directory: ./risk-engine
+        continue-on-error: true
+
+      - name: Audit service-a dependencies
+        run: npm audit --audit-level=high
+        working-directory: ./service-a
+        continue-on-error: true
+
+      - name: Audit service-b dependencies
+        run: npm audit --audit-level=high
+        working-directory: ./service-b
+        continue-on-error: true
+
+      - name: Audit loadgen dependencies
+        run: npm audit --audit-level=high
+        working-directory: ./loadgen
+        continue-on-error: true
+
+  k8s-validate:
+    name: Kubernetes Manifest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          sudo mv kubeconform /usr/local/bin/
+
+      - name: Validate Kubernetes manifests
+        run: |
+          kubeconform -strict -summary -output tap \
+            ./k8s/*.yaml
+
+  docker-build:
+    name: Docker Build Test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build service-a
+        uses: docker/build-push-action@v5
+        with:
+          context: ./service-a
+          push: false
+          tags: adaptive-chaos-service-a:test
+          load: true
+
+      - name: Build service-b
+        uses: docker/build-push-action@v5
+        with:
+          context: ./service-b
+          push: false
+          tags: adaptive-chaos-service-b:test
+          load: true
+
+      - name: Build risk-engine
+        uses: docker/build-push-action@v5
+        with:
+          context: ./risk-engine
+          push: false
+          tags: adaptive-chaos-risk-engine:test
+          load: true
+
+      - name: Build loadgen
+        uses: docker/build-push-action@v5
+        with:
+          context: ./loadgen
+          push: false
+          tags: adaptive-chaos-loadgen:test
+          load: true
+
+  docs:
+    name: Documentation Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required files exist
+        run: |
+          test -f README.md || (echo "README.md missing" && exit 1)
+          test -f LICENSE || (echo "LICENSE missing" && exit 1)
+          test -f CONTRIBUTING.md || (echo "CONTRIBUTING.md missing" && exit 1)
+          test -f SECURITY.md || (echo "SECURITY.md missing" && exit 1)
+          test -f CHANGELOG.md || (echo "CHANGELOG.md missing" && exit 1)
+          test -f docs/AUDIT_REPORT.md || (echo "docs/AUDIT_REPORT.md missing" && exit 1)

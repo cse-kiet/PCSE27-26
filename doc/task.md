@@ -238,9 +238,8 @@ of the one component holding pod-delete permission.
 becomes one backend behind one interface rather than a second copy.
 
 **Publish the layered architecture and settle the project identity**
-Document the search / safety / injector separation as the architecture once the layers land, and
-reconcile the naming — the paper uses *Entropy Chaos* while the README reads "Adaptive Risk-Aware
-Chaos Engineering".
+Document the search / safety / injector separation as the architecture once the layers land.
+The project is "Adaptive Risk-Aware Chaos Engineering" (Entropy Chaos is the internal codename).
 
 ---
 

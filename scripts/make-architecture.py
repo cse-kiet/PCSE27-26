@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render architecture.png for the paper and the presentation.
+"""Render architecture.png for documentation and presentation.
 
 Draws the current control loop: the load generator drives Service A through the
 Service DNS name; every pod of both services is scraped individually through a

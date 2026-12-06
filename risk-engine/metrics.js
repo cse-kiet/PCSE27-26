@@ -19,20 +19,18 @@ function createMetrics() {
         lastState: 'UNKNOWN',
         decisions: { allow: 0, block: 0 },
         actions: { deleted: 0, cooldown_skip: 0, blocked: 0, failed: 0 },
-        observation: {
-            latencyMs: null, errorRatePercent: null, cpuPercent: null, memoryPercent: null, requestRps: null,
-        },
+        observation: { latencyMs: null, errorRatePercent: null, cpuPercent: null, memoryPercent: null },
     };
 }
 
 function classifyAction(chaosAction) {
     if (!chaosAction) return null;
     if (chaosAction.startsWith('DELETED_POD')) return 'deleted';
+    if (chaosAction.startsWith('EVICTED_POD')) return 'deleted';
+    if (chaosAction.startsWith('DRY_RUN_WOULD_DELETE')) return 'deleted';
     if (chaosAction === 'SKIPPED_COOLDOWN') return 'cooldown_skip';
-    if (chaosAction === 'SKIPPED'
-        || chaosAction === 'BLOCKED_OBSERVABILITY_LOSS'
-        || chaosAction === 'BLOCKED_NO_TRAFFIC'
-        || chaosAction === 'SKIPPED_INSUFFICIENT_REPLICAS') return 'blocked';
+    if (chaosAction === 'SKIPPED' || chaosAction === 'BLOCKED_OBSERVABILITY_LOSS') return 'blocked';
+    if (chaosAction.startsWith('BLOCKED_')) return 'blocked';
     if (chaosAction === 'FAILED') return 'failed';
     return null;
 }

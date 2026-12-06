@@ -45,6 +45,14 @@ spec:
           env:
             - name: FAILURE_RATE
               value: "0.05"
+            - name: SERVICE_B_URL
+              value: "http://service-b:3001"
+            - name: DEPENDENCY_TIMEOUT_MS
+              value: "2000"
+            - name: DEPENDENCY_MAX_RETRIES
+              value: "2"
+            - name: DEPENDENCY_RETRY_DELAY_MS
+              value: "100"
           ports:
             - containerPort: 3000
           # The limit is what the memory signal is measured against: without it
@@ -75,6 +83,9 @@ spec:
         - name: service-b
           image: adaptive-chaos-service-b:local
           imagePullPolicy: Never
+          env:
+            - name: FAILURE_RATE
+              value: "0.0"
           ports:
             - containerPort: 3001
           resources:
@@ -125,8 +136,43 @@ spec:
               value: "false"
             - name: TARGET_SERVICE
               value: service-a
+            - name: TARGET_NAMESPACE
+              value: "default"
+            - name: METRICS_SOURCE
+              value: "prometheus"
+            - name: EXECUTION_MODE
+              value: "dry-run"
+            - name: ALLOWED_SELECTORS
+              value: "app=service-a"
+            - name: ALLOWED_NAMESPACES
+              value: "default"
+            - name: ALLOWED_WORKLOAD_TYPES
+              value: "deployment"
+            # Safety limits (can be overridden)
+            - name: SAFETY_MAX_ERROR_RATE_PERCENT
+              value: "10"
+            - name: SAFETY_MAX_LATENCY_MS
+              value: "2000"
+            - name: SAFETY_MAX_CPU_PERCENT
+              value: "90"
+            - name: SAFETY_MAX_MEMORY_PERCENT
+              value: "90"
+            - name: SAFETY_MIN_REPLICAS_READY
+              value: "2"
+            - name: SAFETY_MAX_CONCURRENT_EXPERIMENTS
+              value: "1"
+            - name: SAFETY_EXPERIMENT_BUDGET_PER_HOUR
+              value: "10"
           ports:
             - containerPort: 3002
+          # Readiness probe: gate is ready when it can score
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3002
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
               cpu: 50m

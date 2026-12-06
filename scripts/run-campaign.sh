@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# run-campaign.sh — executes the evaluation campaign described in the paper.
+# run-campaign.sh — executes the evaluation campaign.
 #
 # Four arms are measured against a continuously running in-cluster load
 # generator:
@@ -42,25 +42,53 @@ BASELINE_FAILURE_RATE=0.05
 mkdir -p "$RESULTS_DIR"
 
 log() { printf '[campaign] %s\n' "$*"; }
+err() { printf '[campaign] ERROR: %s\n' "$*" >&2; }
+
+# Track background PIDs for cleanup
+INJECTOR_PIDS=()
+
+cleanup() {
+    # Kill any background injectors
+    for pid in "${INJECTOR_PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    # Restore baseline state
+    kubectl scale deployment/prometheus --replicas=1 >/dev/null 2>&1 || true
+    kubectl scale deployment/risk-engine --replicas=1 >/dev/null 2>&1 || true
+    kubectl set env deployment/service-a FAILURE_RATE="$BASELINE_FAILURE_RATE" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+# Run kubectl with error checking
+k8s() {
+    if ! kubectl "$@"; then
+        err "kubectl $* failed"
+        return 1
+    fi
+}
 
 restart_engine() {
-    kubectl rollout restart deployment/risk-engine >/dev/null 2>&1
-    kubectl rollout status deployment/risk-engine --timeout=120s >/dev/null 2>&1
+    log "restarting risk-engine"
+    k8s rollout restart deployment/risk-engine
+    k8s rollout status deployment/risk-engine --timeout=120s
 }
 
 reset_client_counters() {
-    kubectl exec deploy/loadgen -- wget -qO- --post-data='' \
-        http://localhost:3005/reset >/dev/null 2>&1
+    log "resetting loadgen counters"
+    k8s exec deploy/loadgen -- wget -qO- --post-data='' http://localhost:3005/reset
 }
 
 capture_run() {
     local arm="$1" run="$2"
-    kubectl logs deployment/risk-engine > "$RESULTS_DIR/$arm-run$run-engine.log" 2>&1
-    kubectl exec deploy/loadgen -- wget -qO- http://localhost:3005/stats \
-        > "$RESULTS_DIR/$arm-run$run-client.json" 2>&1
-    kubectl get pods -l app=service-a -o wide \
-        > "$RESULTS_DIR/$arm-run$run-layout.json" 2>&1
-    log "captured $arm run $run"
+    log "capturing $arm run $run"
+    k8s logs deployment/risk-engine > "$RESULTS_DIR/$arm-run$run-engine.log" 2>&1
+    k8s exec deploy/loadgen -- wget -qO- http://localhost:3005/stats \
+        > "$RESULTS_DIR/$arm-run$run-client.json"
+    k8s get pods -l app=service-a -o json \
+        > "$RESULTS_DIR/$arm-run$run-layout.json"
 }
 
 # A single measured run: fresh engine state, fresh client counters, one window.
@@ -74,8 +102,9 @@ run_once() {
 }
 
 set_failure_rate() {
-    kubectl set env deployment/service-a FAILURE_RATE="$1" >/dev/null 2>&1
-    kubectl rollout status deployment/service-a --timeout=180s >/dev/null 2>&1
+    log "setting FAILURE_RATE=$1"
+    k8s set env deployment/service-a FAILURE_RATE="$1"
+    k8s rollout status deployment/service-a --timeout=180s
 }
 
 wait_for_error_convergence() {
@@ -103,43 +132,40 @@ arm_obs_loss() {
     # the missing metrics and not to a degraded system.
     set_failure_rate "$BASELINE_FAILURE_RATE"
     log "scaling Prometheus to zero replicas"
-    kubectl scale deployment/prometheus --replicas=0 >/dev/null 2>&1
+    k8s scale deployment/prometheus --replicas=0
     sleep 15
     for run in $(seq 1 "$RUNS"); do run_once obs-loss "$run"; done
     log "restoring Prometheus"
-    kubectl scale deployment/prometheus --replicas=1 >/dev/null 2>&1
-    kubectl rollout status deployment/prometheus --timeout=180s >/dev/null 2>&1
+    k8s scale deployment/prometheus --replicas=1
+    k8s rollout status deployment/prometheus --timeout=180s
 }
 
 arm_ungated() {
     set_failure_rate "$DEGRADED_FAILURE_RATE"
     wait_for_error_convergence
     log "scaling the risk engine to zero; chaos is now schedule-driven"
-    kubectl scale deployment/risk-engine --replicas=0 >/dev/null 2>&1
+    k8s scale deployment/risk-engine --replicas=0
     sleep 10
 
     for run in $(seq 1 "$RUNS"); do
         log "=== ungated run $run/$RUNS (${RUN_SECONDS}s) ==="
         reset_client_counters
-        : > "$RESULTS_DIR/ungated-run$run-injections.log"
 
         # Schedule-based injection: one pod every UNGATED_DELETE_INTERVAL_S,
         # with no reference to system state.
         (
             end=$(( $(date +%s) + RUN_SECONDS ))
             while [ "$(date +%s)" -lt "$end" ]; do
-                pod=$(kubectl get pods -l app=service-a -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+                pod=$(k8s get pods -l app=service-a -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
                 if [ -n "$pod" ]; then
-                    kubectl delete pod "$pod" --wait=false >/dev/null 2>&1
+                    k8s delete pod "$pod" --wait=false
                     log "ungated injection: deleted $pod"
-                    # No engine log exists in this arm, so deletions are
-                    # recorded here for analyze-campaign.py to count.
-                    echo "DELETED_POD:$pod" >> "$RESULTS_DIR/ungated-run$run-injections.log"
                 fi
                 sleep "$UNGATED_DELETE_INTERVAL_S"
             done
         ) &
         local injector_pid=$!
+        INJECTOR_PIDS+=("$injector_pid")
 
         sleep "$RUN_SECONDS"
 
@@ -149,17 +175,19 @@ arm_ungated() {
         # counts incomparable.
         kill "$injector_pid" 2>/dev/null || true
         wait "$injector_pid" 2>/dev/null || true
+        # Remove from tracking array
+        INJECTOR_PIDS=("${INJECTOR_PIDS[@]/$injector_pid}")
 
-        kubectl exec deploy/loadgen -- wget -qO- http://localhost:3005/stats \
-            > "$RESULTS_DIR/ungated-run$run-client.json" 2>&1
-        kubectl get pods -l app=service-a -o wide \
-            > "$RESULTS_DIR/ungated-run$run-layout.json" 2>&1
+        k8s exec deploy/loadgen -- wget -qO- http://localhost:3005/stats \
+            > "$RESULTS_DIR/ungated-run$run-client.json"
+        k8s get pods -l app=service-a -o json \
+            > "$RESULTS_DIR/ungated-run$run-layout.json"
         log "captured ungated run $run"
     done
 
     log "restoring the risk engine"
-    kubectl scale deployment/risk-engine --replicas=1 >/dev/null 2>&1
-    kubectl rollout status deployment/risk-engine --timeout=180s >/dev/null 2>&1
+    k8s scale deployment/risk-engine --replicas=1
+    k8s rollout status deployment/risk-engine --timeout=180s
 }
 
 ARMS=("$@")
@@ -173,7 +201,7 @@ for arm in "${ARMS[@]}"; do
         degraded) arm_degraded ;;
         obs-loss) arm_obs_loss ;;
         ungated)  arm_ungated ;;
-        *) log "unknown arm: $arm"; exit 1 ;;
+        *) err "unknown arm: $arm"; exit 1 ;;
     esac
 done
 

@@ -37,6 +37,19 @@ data:
           path: /var/lib/grafana/dashboards
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-credentials
+  labels:
+    app: grafana
+type: Opaque
+stringData:
+  # In production, generate a strong random password and store it here.
+  # For demo purposes, a default is provided but should be changed.
+  admin-user: "admin"
+  admin-password: "changeme123"
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   name: grafana-dashboard-risk-gate
@@ -380,9 +393,15 @@ spec:
             - containerPort: 3000
           env:
             - name: GF_SECURITY_ADMIN_USER
-              value: admin
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-credentials
+                  key: admin-user
             - name: GF_SECURITY_ADMIN_PASSWORD
-              value: admin
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-credentials
+                  key: admin-password
             - name: GF_USERS_ALLOW_SIGN_UP
               value: "false"
             # Lands on the provisioned dashboard instead of Grafana's default home.

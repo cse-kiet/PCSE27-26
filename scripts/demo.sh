@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# demo.sh — a short, narrated walk through the three behaviours the paper claims,
+# demo.sh — a short, narrated walk through the three demonstrated behaviours
 # for showing the system live. It is deliberately not the evaluation harness:
 # run-campaign.sh measures, this one demonstrates. Each phase prints what to
 # watch for and the controller's own verdict, and the cluster is restored to its

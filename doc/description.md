@@ -179,12 +179,11 @@ operating points (`FAILURE_RATE` 0.05 and 0.5). An SLO-relative normalization is
   │   ├── kill.sh                 escalating teardown tiers (dry-run by default)
   │   ├── run-campaign.sh         the evaluation harness
   │   ├── analyze-campaign.py     campaign results -> summary.json
-  │   ├── make-figures.py         regenerates the paper's figures
+  │   ├── make-figures.py         regenerates evaluation figures
   │   ├── make-architecture.py    regenerates the architecture diagram
   │   └── run-all.ps1             Windows one-click launcher
   ├── doc/                        this file and task.md
-  ├── paper.tex                   the paper source
-  └── RUN-EMERGENCY.cmd           Windows double-click entry point
+  └── .github/workflows/          CI pipeline
 ```
 
 ### 4.1 Capabilities
@@ -332,7 +331,7 @@ and per-pod CPU and memory.
 | `scripts/kill.sh` | Teardown in escalating tiers; dry-run by default |
 | `scripts/run-campaign.sh` | The evaluation harness, four arms |
 | `scripts/analyze-campaign.py` | Campaign results → `results/summary.json` |
-| `scripts/make-figures.py` | Regenerates the paper's figures |
+| `scripts/make-figures.py` | Regenerates evaluation figures |
 | `scripts/make-architecture.py` | Regenerates the architecture diagram |
 | `scripts/run-all.ps1` | Windows one-click launcher — see note below |
 | `chaos-module/chaos-injector.js` | One manual pod deletion, outside the gate |
@@ -353,7 +352,7 @@ kubectl scale deployment/loadgen --replicas=1
 bash scripts/run-campaign.sh                 # all four arms, ~55 min
 bash scripts/run-campaign.sh baseline        # or one arm at a time
 python3 scripts/analyze-campaign.py          # summary -> results/summary.json
-python3 scripts/make-figures.py              # regenerates the paper's figures
+python3 scripts/make-figures.py              # regenerates evaluation figures
 ```
 
 Each arm restarts the risk engine so a run's log holds exactly that run's cycles, and resets the
